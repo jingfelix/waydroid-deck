@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Android TV
+Comment=Android TV in a container
+Exec=/home/deck/.local/bin/Waydroid-TV
+Icon=phone
+Terminal=false
+Categories=Game;

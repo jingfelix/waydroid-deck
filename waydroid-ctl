@@ -1,0 +1,147 @@
+#!/bin/bash
+# Root-side controller for the Waydroid container. Installed root-owned in /opt/waydroid/bin.
+set -euo pipefail
+export PATH=/usr/bin:/usr/sbin
+
+BASE=/opt/waydroid
+RUN=/run/waydroid-podman
+NAME=waydroid
+IMAGE=localhost/waydroid-deck:2
+DATA=$BASE/data
+TV=
+if [ "${1:-}" = --tv ]; then
+  shift
+  TV=1 IMAGE=localhost/waydroid-deck-tv:1 DATA=$BASE/data-tv
+fi
+TV_IP=10.88.0.50
+HOST_UID=1000
+
+pm() { podman --root "$BASE/storage" --runroot "$RUN/run" --tmpdir "$RUN/tmp" "$@"; }
+
+running() { [ "$(pm inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null)" = true ]; }
+
+stop() { pm rm -f -t 2 "$NAME" >/dev/null 2>&1 || true; }
+
+is_num() { [[ "$1" =~ ^[0-9]{3,4}$ ]]; }
+
+CAPS=AUDIT_CONTROL,AUDIT_WRITE,BLOCK_SUSPEND,BPF,CHOWN,DAC_OVERRIDE,DAC_READ_SEARCH,FOWNER,FSETID
+CAPS+=,IPC_LOCK,KILL,MKNOD,NET_ADMIN,NET_BIND_SERVICE,NET_BROADCAST,NET_RAW,PERFMON,SETFCAP,SETGID
+CAPS+=,SETPCAP,SETUID,SYSLOG,SYS_ADMIN,SYS_CHROOT,SYS_NICE,SYS_PTRACE,SYS_RESOURCE,WAKE_ALARM
+
+# Runs after the container's namespaces exist but before any Android code does.
+preflight() {
+  local pid="$1" m="/proc/$1/mountinfo" p
+  for p in /proc/sysrq-trigger /proc/sys /sys; do
+    awk -v p="$p" '$5==p {o=$6} END {exit !(o ~ /^ro(,|$)/)}' "$m" ||
+      { echo "preflight: $p is writable, refusing to start" >&2; return 1; }
+  done
+  local caps
+  caps=$(pm inspect -f '{{.BoundingCaps}}' "$NAME") || caps=
+  if [[ "$caps" != *CAP_SYS_ADMIN* || "$caps" =~ SYS_BOOT|SYS_MODULE|SYS_RAWIO|SYS_TIME ]]; then
+    echo "preflight: unexpected capabilities, refusing to start" >&2; return 1
+  fi
+  [ "$(pm inspect -f '{{.HostConfig.Privileged}}' "$NAME")" = false ] ||
+    { echo "preflight: container is privileged, refusing to start" >&2; return 1; }
+}
+
+start() {
+  local mode="${1:-headless}" sock="${2:-}" w="${3:-1280}" h="${4:-800}"
+  is_num "$w" && is_num "$h" || { echo "bad size" >&2; exit 2; }
+  local vols=() props=()
+  case "$mode" in
+    headless)
+      props=(ro.hardware.hwcomposer=redroid ro.boot.redroid_fps=60
+             "ro.boot.redroid_width=$w" "ro.boot.redroid_height=$h") ;;
+    wayland)
+      [[ "$sock" =~ ^(gamescope|wayland)-[0-9]+$ ]] || { echo "bad socket name" >&2; exit 2; }
+      local path="/run/user/$HOST_UID/$sock"
+      [ -S "$path" ] && [ ! -L "$path" ] || { echo "no socket at $path" >&2; exit 2; }
+      vols=(-v "$path:/run/xdg/wayland-0")
+      props=(ro.hardware.hwcomposer=waydroid)
+      if [ -S "/run/user/$HOST_UID/pulse/native" ]; then
+        vols+=(-v "/run/user/$HOST_UID/pulse:/run/xdg/pulse")
+        props+=(waydroid.pulse_runtime_path=/run/xdg/pulse)
+      fi ;;
+    *) echo "bad mode" >&2; exit 2 ;;
+  esac
+
+  modprobe loop
+  python3 -I "$BASE/bin/loop-nodes.py" host
+  mkdir -p "$RUN" "$DATA"
+  stop
+  # adb has no authorization, so it is published on loopback and Tailscale only, not on Wi-Fi.
+  local ports=(-p 127.0.0.1:5555:5555) ts
+  ts=$(ip -4 -o addr show dev tailscale0 2>/dev/null | awk '{sub("/.*","",$4); print $4; exit}') || true
+  [ -z "$ts" ] || ports+=(-p "$ts:5555:5555")
+  # binderfs gets a dynamic device number.
+  local binder pid
+  binder=$(awk '$2 ~ /binder$/ {print $1; exit}' /proc/devices)
+  [ -n "$binder" ] || { echo "no binder in this kernel" >&2; exit 1; }
+  # So does the DMA-BUF heap, which Android's video decoders get their buffers from.
+  local heap
+  heap=$(stat -c '%Hr:%Lr' /dev/dma_heap/system)
+  local extra=(--entrypoint /init) args=()
+  if [ -n "$TV" ]; then
+    # The TV build expects the Waydroid host tools to pick drivers and to run DHCP; do both here.
+    # The network file is written only into a brand-new data directory, never over Android's files.
+    if [ -z "$(ls -A "$DATA")" ]; then
+      install -d -o 1000 -g 1000 -m 770 "$DATA/misc/ethernet"
+      chown 1000:9998 "$DATA/misc"; chmod 1771 "$DATA/misc"
+      python3 -I "$BASE/bin/ethernet-config.py" "$DATA/misc/ethernet/ipconfig.txt" "$TV_IP" 10.88.0.1 8.8.8.8
+      chown 1000:1000 "$DATA/misc/ethernet/ipconfig.txt"; chmod 660 "$DATA/misc/ethernet/ipconfig.txt"
+    fi
+    extra=(--ip "$TV_IP" --env LD_LIBRARY_PATH=/system/lib64/bootstrap:/system/lib64
+           --entrypoint /system/bin/bootstrap/linker64)
+    args=(/system/bin/sh /tv-entry.sh)
+    props+=(ro.hardware.egl=mesa ro.hardware.gralloc=minigbm ro.hardware.vulkan=radeon
+            gralloc.gbm.device=/dev/dri/renderD128 ro.opengles.version=196610
+            atv.setup.bt_remote_pairing=false)
+    vols+=(-v "$BASE/bin/gapps.rc:/system/product/etc/init/gapps.rc:ro")
+    # Gamepads can come and go, so allow the free input numbers now; "attach" adds the actual nodes,
+    # and only for Steam's virtual gamepads.
+    local minor
+    for minor in $(python3 -I "$BASE/bin/loop-nodes.py" pad-minors); do
+      extra+=(--device-cgroup-rule="c 13:$minor rwm")
+    done
+  fi
+  # /proc/sys/net is per network namespace, so writes there affect the container only.
+  # 10:183 is the hardware RNG, which Android's seeder requires.
+  # Block devices: loop (major 7) only, never the SSD. --no-hosts etc. keep podman out of Android's /etc.
+  pm create -t --name "$NAME" --systemd=false --pids-limit=-1 \
+    --cap-drop=all --cap-add="$CAPS" --security-opt unmask=/sys/fs/cgroup \
+    --device /dev/dri/renderD128 --device /dev/fuse --device /dev/net/tun \
+    --device-cgroup-rule="c $binder:* rwm" --device-cgroup-rule='b 7:* rwm' \
+    --device-cgroup-rule='c 10:237 rwm' --device-cgroup-rule='c 1:11 rwm' \
+    --device-cgroup-rule='c 10:183 rm' --device-cgroup-rule="c $heap rm" -v /proc/sys/net:/proc/sys/net \
+    --no-hosts --no-hostname --dns=none \
+    -v "$DATA:/data" "${vols[@]}" "${ports[@]}" \
+    "${extra[@]}" "$IMAGE" "${args[@]}" ro.adb.secure=0 "${props[@]}" >/dev/null
+  pm init "$NAME" >/dev/null
+  pid=$(pm inspect -f '{{.State.Pid}}' "$NAME")
+  if ! preflight "$pid"; then stop; exit 1; fi
+  pm start "$NAME"
+  python3 -I "$BASE/bin/loop-nodes.py" container "$pid" || true
+}
+
+wait_boot() {
+  for _ in $(seq 90); do
+    running || { echo "container exited"; return 1; }
+    [ "$(pm exec "$NAME" /system/bin/getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] &&
+      { echo "boot completed"; return 0; }
+    sleep 2
+  done
+  echo "boot timed out"; return 1
+}
+
+case "${1:-}" in
+  start)  shift; start "$@" ;;
+  stop)   stop ;;
+  wait)   wait_boot ;;
+  attach) [ -z "$TV" ] || python3 -I "$BASE/bin/loop-nodes.py" pads "$(pm inspect -f '{{.State.Pid}}' "$NAME")" || true
+          while running; do sleep 1; done ;;
+  status) pm ps -a; running && pm exec "$NAME" /system/bin/getprop ;;
+  logs)   pm logs --tail 200 "$NAME" 2>&1 || true
+          pm exec "$NAME" /system/bin/logcat -d -t 3000 2>&1 || true ;;
+  screenshot) pm exec "$NAME" /system/bin/screencap -p ;;
+  *) echo "usage: waydroid-ctl [--tv] start [headless | wayland SOCKET [W H]] | stop | wait | attach | status | logs | screenshot" >&2; exit 2 ;;
+esac

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Waydroid
+Comment=Android in a container
+Exec=/home/deck/.local/bin/Waydroid
+Icon=phone
+Terminal=false
+Categories=Game;

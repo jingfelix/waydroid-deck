@@ -1,0 +1,37 @@
+#!/bin/bash
+# User-side launcher: shows Android in a nested gamescope and stops it when the window closes.
+CTL=/opt/waydroid/bin/waydroid-ctl
+TV=
+if [ "${1:-}" = --tv ]; then TV=--tv; shift; fi
+
+if [ "${1:-}" = --inner ]; then
+  trap 'sudo -n $CTL stop' EXIT
+  trap 'exit 0' TERM INT HUP
+  sudo -n $CTL $TV start wayland "${GAMESCOPE_WAYLAND_DISPLAY:-$WAYLAND_DISPLAY}" "$WAYDROID_WIDTH" "$WAYDROID_HEIGHT" || exit 1
+  sudo -n $CTL $TV attach &
+  wait $!
+  exit
+fi
+mkdir -p "$HOME/.local/state"
+exec >"$HOME/.local/state/waydroid-session.log" 2>&1
+# /usr/bin/gamescope carries a file capability, which hides its /proc entry from mangoapp and makes
+# Steam's performance overlay crash in a loop. A plain copy drops it; refreshed to follow updates.
+# The copy must also stay silent: it would post its own frame times to the queue mangoapp reads from
+# the outer gamescope, and the overlay would show a mix of both. Its only msgsnd import is renamed to
+# getpid (same length, ignores arguments, reports success). If the name is absent, nothing changes.
+GS="$HOME/.cache/waydroid/gamescope"
+mkdir -p "${GS%/*}"
+LC_ALL=C sed 's/\x00msgsnd\x00/\x00getpid\x00/' /usr/bin/gamescope > "$GS.new" && chmod 755 "$GS.new" && mv -f "$GS.new" "$GS" || exit 1
+
+# Render at the size Steam gives this game: 1280x800 on the built-in screen, more on an external one.
+# Read once, so a change needs a relaunch.
+read -r W H < <(xrandr 2>/dev/null | sed -n 's/^Screen 0:.* current \([0-9]*\) x \([0-9]*\),.*/\1 \2/p')
+if ! [[ "$W" =~ ^[0-9]{3,4}$ && "$H" =~ ^[0-9]{3,4}$ ]]; then W=1280 H=800; fi
+export WAYDROID_WIDTH=${WAYDROID_WIDTH:-$W} WAYDROID_HEIGHT=${WAYDROID_HEIGHT:-$H}
+W=$WAYDROID_WIDTH H=$WAYDROID_HEIGHT
+echo "size ${W}x$H"
+
+# The Steam overlay and the outer gamescope's WSI layer do not belong in the nested instance.
+exec env -u LD_PRELOAD ENABLE_GAMESCOPE_WSI=0 "$GS" ${WAYDROID_GAMESCOPE_ARGS:--f} \
+  -W "$W" -H "$H" -w "$W" -h "$H" -r "${WAYDROID_FPS:-60}" \
+  --expose-wayland -- "$(readlink -f "$0")" $TV --inner

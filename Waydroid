@@ -1,0 +1,3 @@
+#!/bin/bash
+# Steam shortcut target. Exists before the root install so Steam can resolve it.
+exec /opt/waydroid/bin/waydroid-session "$@"
